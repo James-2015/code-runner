@@ -110,7 +110,13 @@
     <div class="main-split">
         <div class="editor-col">
             <div class="pane" style="flex:1;">
-                <div class="pane-header"><span>📝 代码编辑器</span><div class="actions"><button id="exampleBtn">加载示例</button></div></div>
+                <div class="pane-header">
+                    <span>📝 代码编辑器</span>
+                    <div class="actions">
+                        <button id="formatBtn">✨ 格式化</button>
+                        <button id="exampleBtn">加载示例</button>
+                    </div>
+                </div>
                 <textarea id="codeEditor" class="code-editor" spellcheck="false"></textarea>
             </div>
         </div>
@@ -226,6 +232,7 @@
     const judgeBtn = document.getElementById('judgeBtn');
     const clearBtn = document.getElementById('clearBtn');
     const exampleBtn = document.getElementById('exampleBtn');
+    const formatBtn = document.getElementById('formatBtn');
     const copyOutputBtn = document.getElementById('copyOutputBtn');
     const codeEditor = document.getElementById('codeEditor');
     const outputView = document.getElementById('outputView');
@@ -374,7 +381,6 @@
         const t0 = performance.now();
 
         try {
-            // 构建 batch 请求体
             const submissions = samples.map(s => ({
                 source_code: code,
                 language_id: currentLang.judge0Id,
@@ -385,10 +391,8 @@
             appendLine(`✅ 已提交，获得 ${tokens.length} 个 token\n`, 'ok');
             appendLine('⏳ 批量查询结果中...\n', 'info');
 
-            // 批量轮询
             const results = await pollBatchFast(tokens);
 
-            // 逐个比对
             for (let i = 0; i < samples.length; i++) {
                 const s = samples[i];
                 const result = results[i];
@@ -408,7 +412,6 @@
             }
             renderSamples();
 
-            // 汇总
             const total = samples.length;
             const passed = samples.filter(x => x.status === 'pass').length;
             summaryBadge.style.display = 'inline-block';
@@ -474,7 +477,6 @@
         return data.map(item => item.token);
     }
 
-    // 单次轮询（激进策略：50ms 起，指数退避至 800ms）
     async function pollSingleFast(token, maxTries = 40) {
         let delay = 50;
         for (let i = 0; i < maxTries; i++) {
@@ -488,7 +490,6 @@
         throw new Error('轮询超时');
     }
 
-    // 批量轮询：一次请求查询所有 token
     async function pollBatchFast(tokens, maxTries = 40) {
         const tokensStr = tokens.join(',');
         let delay = 100;
@@ -498,10 +499,8 @@
             if (!resp.ok) throw new Error(`批量查询失败 (HTTP ${resp.status})`);
             const data = await resp.json();
             const subs = data.submissions || [];
-            // 检查是否全部完成（status.id >= 3）
             const allDone = subs.every(s => s.status && s.status.id >= 3);
             if (allDone && subs.length === tokens.length) {
-                // 按原始 token 顺序返回
                 const map = {};
                 subs.forEach(s => { map[s.token] = s; });
                 return tokens.map(t => map[t] || null);
@@ -527,6 +526,253 @@
     }
 
     function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+    // ============================================================
+    // 自动代码格式化（轻量、多语言）
+    // ============================================================
+    function formatBraceLanguage(code, indentUnit = '    ') {
+        const lines = code.replace(/\r\n/g, '\n').split('\n');
+        let level = 0;
+        const out = [];
+
+        for (let raw of lines) {
+            const line = raw.trimEnd();
+            if (!line.trim()) { out.push(''); continue; }
+
+            const trimmed = line.trim();
+            const startsWithClose = /^[}\)\]]/.test(trimmed);
+            if (startsWithClose) level = Math.max(0, level - 1);
+
+            let delta = 0;
+            let inStr = false, strCh = '', inLineComment = false, inBlockComment = false;
+            for (let i = 0; i < trimmed.length; i++) {
+                const c = trimmed[i], n = trimmed[i + 1];
+                if (inLineComment) break;
+                if (inBlockComment) { if (c === '*' && n === '/') { inBlockComment = false; i++; } continue; }
+                if (inStr) { if (c === '\\') { i++; continue; } if (c === strCh) inStr = false; continue; }
+                if (c === '/' && n === '/') { inLineComment = true; i++; continue; }
+                if (c === '/' && n === '*') { inBlockComment = true; i++; continue; }
+                if (c === '"' || c === "'" || c === '`') { inStr = true; strCh = c; continue; }
+                if (c === '{' || c === '(' || c === '[') delta++;
+                else if (c === '}' || c === ')' || c === ']') delta--;
+            }
+
+            out.push(indentUnit.repeat(level) + trimmed);
+
+            if (/[{\(\[]\s*$/.test(trimmed) && delta >= 0) level += Math.max(1, delta);
+            else if (delta > 0) level += delta;
+        }
+        return out.join('\n');
+    }
+
+    function formatPython(code, indentUnit = '    ') {
+        const lines = code.replace(/\r\n/g, '\n').split('\n');
+        let level = 0;
+        const out = [];
+
+        for (let raw of lines) {
+            const trimmed = raw.trim();
+            if (!trimmed) { out.push(''); continue; }
+
+            const isClose = /^(return|pass|break|continue|raise|yield|else|elif|except|finally)\b/.test(trimmed);
+            if (isClose && /^(else|elif|except|finally)\b/.test(trimmed)) {
+                level = Math.max(0, level - 1);
+            }
+
+            out.push(indentUnit.repeat(level) + trimmed);
+
+            if (/:\s*$/.test(trimmed)) level++;
+            if (/^(else|elif|except|finally)\b/.test(trimmed) && /:\s*$/.test(trimmed)) level++;
+        }
+        return out.join('\n');
+    }
+
+    function autoFormat(code, langId) {
+        if (!code || !code.trim()) return code;
+
+        switch (langId) {
+            case 'python':
+            case 'ruby':
+                return formatPython(code);
+            case 'html':
+                return code;
+            case 'javascript':
+            case 'typescript':
+            case 'java':
+            case 'csharp':
+            case 'go':
+            case 'rust':
+            case 'kotlin':
+            case 'swift':
+            case 'dart':
+            case 'scala':
+            case 'cpp':
+            case 'c':
+            case 'php':
+            case 'groovy':
+            case 'fsharp':
+                return formatBraceLanguage(code);
+            case 'pascal':
+                return formatBraceLanguage(code, '  ');
+            default:
+                try { return formatBraceLanguage(code); } catch { return code; }
+        }
+    }
+
+    formatBtn.addEventListener('click', () => {
+        const code = codeEditor.value;
+        if (!code.trim()) { showToast('代码为空'); return; }
+        try {
+            const formatted = autoFormat(code, currentLang.id);
+            if (formatted === code) {
+                showToast('已是格式化状态');
+                return;
+            }
+            const selStart = codeEditor.selectionStart;
+            const ratio = code.length ? selStart / code.length : 0;
+            codeEditor.value = formatted;
+            const newPos = Math.round(formatted.length * ratio);
+            codeEditor.selectionStart = codeEditor.selectionEnd = Math.min(newPos, formatted.length);
+            showToast('✨ 已格式化');
+        } catch (e) {
+            showToast('格式化失败：' + e.message);
+        }
+    });
+
+    // ============================================================
+    // Eclipse 风格自动补全（括号/引号配对 + 回车智能缩进）
+    // ============================================================
+    const PAIRS = {
+        '{': '}',
+        '(': ')',
+        '[': ']',
+        '"': '"',
+        "'": "'",
+        '`': '`'
+    };
+    const CLOSERS = new Set(['}', ')', ']', '"', "'", '`']);
+
+    function getIndentOfLine(line) {
+        const m = line.match(/^(\s*)/);
+        return m ? m[1] : '';
+    }
+
+    function getIndentUnit() {
+        // 根据语言：Python/Ruby 用 4 空格；其余也 4 空格
+        return '    ';
+    }
+
+    function handleEditorKeyDown(e) {
+        const el = codeEditor;
+        const value = el.value;
+        const start = el.selectionStart;
+        const end = el.selectionEnd;
+        const lang = currentLang.id;
+
+        // ---- Tab 键：插入 4 空格（避免焦点跳走） ----
+        if (e.key === 'Tab') {
+            e.preventDefault();
+            const indent = getIndentUnit();
+            // 支持多行选择时整体缩进
+            if (start !== end) {
+                const before = value.slice(0, start);
+                const selected = value.slice(start, end);
+                const after = value.slice(end);
+                const lines = selected.split('\n');
+                const newLines = lines.map(l => indent + l);
+                const newSelected = newLines.join('\n');
+                el.value = before + newSelected + after;
+                el.selectionStart = start;
+                el.selectionEnd = start + newSelected.length;
+            } else {
+                el.value = value.slice(0, start) + indent + value.slice(end);
+                el.selectionStart = el.selectionEnd = start + indent.length;
+            }
+            return;
+        }
+
+        // ---- Enter 键：智能缩进 ----
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            const lineStart = value.lastIndexOf('\n', start - 1) + 1;
+            const currentLine = value.slice(lineStart, start);
+            const indent = getIndentOfLine(currentLine);
+            const trimmedLine = currentLine.trim();
+
+            // 判断是否需要增加一级缩进
+            const needIndent = /[{\(\[]\s*$/.test(trimmedLine) && !/^\s*[}\)\]]/.test(trimmedLine);
+            const newIndent = needIndent ? indent + getIndentUnit() : indent;
+
+            // 如果光标在成对括号之间且用户刚输入了 {，回车后应该：
+            // 先插入换行 + 缩进，再把闭合括号放在下一行合适位置
+            const charBefore = value[start - 1];
+            const charAfter = value[start];
+
+            if (PAIRS[charBefore] && charAfter === PAIRS[charBefore] && start === end) {
+                // 光标在 {|} 之间
+                const insert = '\n' + newIndent;
+                const closingIndent = indent;
+                el.value = value.slice(0, start) + insert + '\n' + closingIndent + value.slice(end);
+                el.selectionStart = el.selectionEnd = start + insert.length;
+                return;
+            }
+
+            // 普通回车：插入换行 + 新缩进
+            const insert = '\n' + newIndent;
+            el.value = value.slice(0, start) + insert + value.slice(end);
+            el.selectionStart = el.selectionEnd = start + insert.length;
+            return;
+        }
+
+        // ---- 自动补全右括号/引号 ----
+        if (PAIRS[e.key]) {
+            // 如果是引号，且当前是"关闭引号"场景（光标前是同一个引号），不补全
+            if (e.key === '"' || e.key === "'" || e.key === '`') {
+                if (value[start - 1] === e.key) {
+                    // 用户手动闭合，跳过
+                    return;
+                }
+            }
+            e.preventDefault();
+            const closing = PAIRS[e.key];
+            // 如果有选中文本，用括号包裹选中内容
+            if (start !== end) {
+                const selected = value.slice(start, end);
+                const wrapped = e.key + selected + closing;
+                el.value = value.slice(0, start) + wrapped + value.slice(end);
+                el.selectionStart = start + 1;
+                el.selectionEnd = start + 1 + selected.length;
+                return;
+            }
+            // 普通输入：补全括号，光标置于中间
+            el.value = value.slice(0, start) + e.key + closing + value.slice(end);
+            el.selectionStart = el.selectionEnd = start + 1;
+            return;
+        }
+
+        // ---- 按右括号/引号时如果光标后已有该字符，则跳过 ----
+        if (CLOSERS.has(e.key)) {
+            if (value[start] === e.key) {
+                e.preventDefault();
+                el.selectionStart = el.selectionEnd = start + 1;
+                return;
+            }
+        }
+
+        // ---- Backspace 在空括号中间时同时删除配对 ----
+        if (e.key === 'Backspace' && start === end && start > 0) {
+            const before = value[start - 1];
+            const after = value[start];
+            if (PAIRS[before] && after === PAIRS[before]) {
+                e.preventDefault();
+                el.value = value.slice(0, start - 1) + value.slice(start + 1);
+                el.selectionStart = el.selectionEnd = start - 1;
+                return;
+            }
+        }
+    }
+
+    codeEditor.addEventListener('keydown', handleEditorKeyDown);
 
     // ============================================================
     // 样例管理
